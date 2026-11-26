@@ -13,6 +13,7 @@
     "dev:web": "npm run dev -w web",
     "build": "npm run build -w web",
     "start": "npm run start -w server",
+    "start:cluster": "node server/src/cluster.js",
     "vocab:build": "node server/scripts/build-vocab.mjs",
     "smoke": "node server/scripts/smoke.mjs",
     "loadtest": "node server/scripts/loadtest.mjs"

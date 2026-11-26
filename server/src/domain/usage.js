@@ -3,6 +3,7 @@ import { prepare, transaction } from "../db/index.js";
 import { newId } from "../lib/ids.js";
 
 const pending = [];
+const CLEAR_CUTOFF_KEY = "requests_cleared_at";
 const INSERT_SQL = `
   INSERT INTO requests (
     id, request_id, api_key_id, api_key_name, model_id, endpoint, stream,
@@ -11,13 +12,25 @@ const INSERT_SQL = `
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `;
 
+function clearCutoff() {
+  const row = prepare("SELECT value FROM app_meta WHERE key = ?").get(CLEAR_CUTOFF_KEY);
+  return Number(row?.value) || 0;
+}
+
 function flush() {
   if (!pending.length) return;
-  const rows = pending.splice(0, pending.length);
+  let rows = [];
   try {
     transaction(() => {
+      // 在写锁内读取清空时间点：其他 worker 的清空操作提交后，
+      // 这里会把清空前产生的待落盘记录丢掉，避免清空后又被写回来。
+      const cutoff = clearCutoff();
+      rows = pending.splice(0, pending.length);
+      const fresh = rows.filter((row) => Number(row.created_at || 0) > cutoff);
+      if (!fresh.length) return;
+
       const insert = prepare(INSERT_SQL);
-      for (const row of rows) {
+      for (const row of fresh) {
         insert.run(
           row.id,
           row.request_id,
@@ -41,7 +54,7 @@ function flush() {
     });
   } catch {
     // 写入失败时放回队列，下一轮再试，避免统计丢数据。
-    pending.unshift(...rows);
+    if (rows.length) pending.unshift(...rows);
   }
 }
 
@@ -56,6 +69,22 @@ export function recordRequest(entry) {
 
 export function flushRequests() {
   flush();
+}
+
+/**
+ * 清空所有调用记录（包括尚未落盘的缓冲）。
+ * 写入 app_meta 的清空时间点用于让其他 worker 丢弃清空前产生的待落盘记录。
+ * 返回删除的已落盘行数；正在处理中的请求完成后仍会正常记录。
+ */
+export function clearRequests() {
+  pending.length = 0;
+  return transaction(() => {
+    prepare(
+      "INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    ).run(CLEAR_CUTOFF_KEY, String(Date.now()));
+    const result = prepare("DELETE FROM requests").run();
+    return Number(result.changes || 0);
+  });
 }
 
 function iso(value) {
@@ -85,7 +114,28 @@ function toRequest(row) {
   };
 }
 
-export function listRequests({ limit = 50, modelId, apiKeyId, status, since } = {}) {
+function statusFilterClause(status) {
+  const value = String(status ?? "").trim().toLowerCase();
+  if (!value || value === "all") return null;
+  if (value === "success") return { sql: "status < 400", params: [] };
+  if (value === "error" || value === "failed" || value === "failure") {
+    return { sql: "status >= 400", params: [] };
+  }
+  const range = /^([2-5])xx$/.exec(value);
+  if (range) {
+    const start = Number(range[1]) * 100;
+    return { sql: "status >= ? AND status < ?", params: [start, start + 100] };
+  }
+  if (/^\d{3}$/.test(value)) return { sql: "status = ?", params: [Number(value)] };
+  return null;
+}
+
+function epoch(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : null;
+}
+
+function buildRequestFilter({ modelId, apiKeyId, status, since, from, to } = {}) {
   const clauses = [];
   const params = [];
   if (modelId) {
@@ -96,16 +146,64 @@ export function listRequests({ limit = 50, modelId, apiKeyId, status, since } = 
     clauses.push("api_key_id = ?");
     params.push(String(apiKeyId));
   }
-  if (status === "error") clauses.push("status >= 400");
-  if (status === "success") clauses.push("status < 400");
-  if (since) {
-    clauses.push("created_at >= ?");
-    params.push(Number(since));
+  const statusFilter = statusFilterClause(status);
+  if (statusFilter) {
+    clauses.push(statusFilter.sql);
+    params.push(...statusFilter.params);
   }
-  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const fromAt = epoch(from) ?? epoch(since);
+  if (fromAt) {
+    clauses.push("created_at >= ?");
+    params.push(fromAt);
+  }
+  const toAt = epoch(to);
+  if (toAt) {
+    clauses.push("created_at <= ?");
+    params.push(toAt);
+  }
+  return {
+    where: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "",
+    params,
+  };
+}
+
+export function listRequests({
+  limit = 50,
+  offset = 0,
+  modelId,
+  apiKeyId,
+  status,
+  since,
+  from,
+  to,
+} = {}) {
+  const { where, params } = buildRequestFilter({
+    modelId,
+    apiKeyId,
+    status,
+    since,
+    from,
+    to,
+  });
   const cappedLimit = Math.min(500, Math.max(1, Number(limit) || 50));
-  const rows = prepare(`SELECT * FROM requests ${where} ORDER BY created_at DESC LIMIT ?`).all(...params, cappedLimit);
+  const cappedOffset = Math.max(0, Math.floor(Number(offset) || 0));
+  const rows = prepare(
+    `SELECT * FROM requests ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+  ).all(...params, cappedLimit, cappedOffset);
   return rows.map(toRequest);
+}
+
+export function countRequests({ modelId, apiKeyId, status, since, from, to } = {}) {
+  const { where, params } = buildRequestFilter({
+    modelId,
+    apiKeyId,
+    status,
+    since,
+    from,
+    to,
+  });
+  const row = prepare(`SELECT COUNT(*) AS count FROM requests ${where}`).get(...params);
+  return Number(row.count || 0);
 }
 
 function average(value) {

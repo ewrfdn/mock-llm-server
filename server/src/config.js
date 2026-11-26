@@ -38,6 +38,10 @@ export const config = Object.freeze({
 
   host,
   port,
+  workers: Math.max(
+    1,
+    Math.min(64, Math.floor(number(process.env.WORKERS ?? process.env.WEB_CONCURRENCY, 1))),
+  ),
   publicBaseUrl,
   dataDir,
   dbPath,

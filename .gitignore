@@ -3,4 +3,5 @@ data/
 web/dist/
 .env
 *.log
+*.tar
 .DS_Store

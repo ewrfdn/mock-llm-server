@@ -1,7 +1,13 @@
 import { prepare, transaction } from "../db/index.js";
 import { AppError, conflict, notFound } from "../lib/errors.js";
 import { validateModelRanges, modelCreateSchema, modelPatchSchema } from "./schemas.js";
+import {
+  availabilityLevelForPercent,
+  availabilityPercent,
+  availabilityPercentForModel,
+} from "./constants.js";
 import { clearModelCache } from "../simulation/cache.js";
+import { broadcastToWorkers } from "../cluster-bus.js";
 
 function iso(value) {
   return value ? new Date(Number(value)).toISOString() : null;
@@ -22,9 +28,12 @@ export function toModel(row) {
     ttft_ms_min: Number(row.ttft_ms_min),
     ttft_ms_max: Number(row.ttft_ms_max),
     availability_level: Number(row.availability_level),
+    availability_percent: availabilityPercentForModel(row),
     cache_hit_rate_min: Number(row.cache_hit_rate_min),
     cache_hit_rate_max: Number(row.cache_hit_rate_max),
     failure_delay_ms: Number(row.failure_delay_ms) || 0,
+    thinking_key_set: Boolean(row.thinking_key),
+    thinking_consistency: Boolean(row.thinking_consistency),
     context_window: Number(row.context_window),
     enabled: Boolean(row.enabled),
     created_at: iso(row.created_at),
@@ -44,6 +53,12 @@ export function getModel(id) {
   return toModel(row);
 }
 
+/** Signing secrets stay out of list/get API responses. */
+export function getModelSigningKey(id) {
+  const row = prepare("SELECT thinking_key FROM models WHERE id = ?").get(String(id));
+  return row?.thinking_key || "";
+}
+
 export function requireModel(id) {
   const model = getModel(id);
   if (!model) throw notFound(`模型 ${id} 不存在`, "model_not_found");
@@ -60,16 +75,23 @@ export function createModel(input) {
 
   const now = Date.now();
   const displayName = data.display_name || data.id;
+  const availability = data.availability_percent !== undefined
+    ? Number(data.availability_percent)
+    : availabilityPercent(data.availability_level ?? 1);
+  const availabilityLevel = data.availability_level !== undefined
+    ? data.availability_level
+    : availabilityLevelForPercent(availability);
 
   transaction(() => {
     prepare(`
       INSERT INTO models (
         id, display_name, description, qpm_limit, tpm_limit,
         output_tokens_min, output_tokens_max, tps_min, tps_max,
-        ttft_ms_min, ttft_ms_max, availability_level,
-        cache_hit_rate_min, cache_hit_rate_max, failure_delay_ms, context_window,
+        ttft_ms_min, ttft_ms_max, availability_level, availability_percent,
+        cache_hit_rate_min, cache_hit_rate_max, failure_delay_ms,
+        thinking_key, thinking_consistency, context_window,
         enabled, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       data.id,
       displayName,
@@ -82,10 +104,13 @@ export function createModel(input) {
       data.tps_max,
       data.ttft_ms_min,
       data.ttft_ms_max,
-      data.availability_level,
+      availabilityLevel,
+      availability,
       data.cache_hit_rate_min,
       data.cache_hit_rate_max,
       data.failure_delay_ms ?? 0,
+      data.thinking_key ?? "",
+      data.thinking_consistency ? 1 : 0,
       data.context_window,
       data.enabled ? 1 : 0,
       now,
@@ -99,8 +124,34 @@ export function createModel(input) {
 export function updateModel(id, input) {
   const current = requireModel(id);
   const patch = modelPatchSchema.parse(input);
+  const raw = prepare("SELECT * FROM models WHERE id = ?").get(id);
+  const thinkingKey =
+    patch.thinking_key === undefined ? raw.thinking_key || "" : patch.thinking_key;
+  const thinkingConsistency =
+    patch.thinking_consistency === undefined
+      ? Boolean(raw.thinking_consistency)
+      : patch.thinking_consistency;
 
-  const merged = { ...current, ...patch };
+  const currentPercent = availabilityPercentForModel(current);
+  const nextPercent =
+    patch.availability_percent !== undefined
+      ? Number(patch.availability_percent)
+      : patch.availability_level !== undefined
+        ? availabilityPercent(patch.availability_level)
+        : currentPercent;
+  const nextLevel =
+    patch.availability_level !== undefined
+      ? patch.availability_level
+      : patch.availability_percent !== undefined
+        ? availabilityLevelForPercent(nextPercent)
+        : current.availability_level;
+
+  const merged = {
+    ...current,
+    ...patch,
+    availability_level: nextLevel,
+    availability_percent: nextPercent,
+  };
   if (patch.display_name === undefined) merged.display_name = current.display_name;
   const errors = validateModelRanges(merged);
   if (errors.length) throw new AppError(422, "invalid_model_config", errors[0], { issues: errors });
@@ -111,8 +162,9 @@ export function updateModel(id, input) {
       UPDATE models SET
         display_name = ?, description = ?, qpm_limit = ?, tpm_limit = ?,
         output_tokens_min = ?, output_tokens_max = ?, tps_min = ?, tps_max = ?,
-        ttft_ms_min = ?, ttft_ms_max = ?, availability_level = ?,
-        cache_hit_rate_min = ?, cache_hit_rate_max = ?, failure_delay_ms = ?, context_window = ?,
+        ttft_ms_min = ?, ttft_ms_max = ?, availability_level = ?, availability_percent = ?,
+        cache_hit_rate_min = ?, cache_hit_rate_max = ?, failure_delay_ms = ?,
+        thinking_key = ?, thinking_consistency = ?, context_window = ?,
         enabled = ?, updated_at = ?
       WHERE id = ?
     `).run(
@@ -127,9 +179,12 @@ export function updateModel(id, input) {
       merged.ttft_ms_min,
       merged.ttft_ms_max,
       merged.availability_level,
+      merged.availability_percent,
       merged.cache_hit_rate_min,
       merged.cache_hit_rate_max,
       merged.failure_delay_ms ?? 0,
+      thinkingKey,
+      thinkingConsistency ? 1 : 0,
       merged.context_window,
       merged.enabled ? 1 : 0,
       now,
@@ -138,6 +193,7 @@ export function updateModel(id, input) {
   });
 
   clearModelCache(id);
+  broadcastToWorkers({ type: "cache:model", modelId: id });
   return getModel(id);
 }
 
@@ -145,5 +201,6 @@ export function deleteModel(id) {
   requireModel(id);
   prepare("DELETE FROM models WHERE id = ?").run(id);
   clearModelCache(id);
+  broadcastToWorkers({ type: "cache:model", modelId: id });
   return true;
 }

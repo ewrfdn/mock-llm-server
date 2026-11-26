@@ -1,4 +1,4 @@
-/** 可用性等级：1 = 100%，等级越高模拟的故障概率越大。 */
+/** 兼容旧配置的可用性等级；实际模拟按 availability_percent 精确控制。 */
 export const AVAILABILITY_LEVELS = Object.freeze([
   { level: 1, percent: 100, label: "L1 · 100% 可用" },
   { level: 2, percent: 99.9, label: "L2 · 99.9% 可用" },
@@ -10,6 +10,28 @@ export const AVAILABILITY_LEVELS = Object.freeze([
 export function availabilityPercent(level) {
   const item = AVAILABILITY_LEVELS.find((entry) => entry.level === Number(level));
   return item ? item.percent : 100;
+}
+
+/** 仅用于旧版 level 字段的展示/兜底，不参与实际概率计算。 */
+export function availabilityLevelForPercent(percent) {
+  const value = Number(percent);
+  if (!Number.isFinite(value)) return 1;
+  let closest = AVAILABILITY_LEVELS[0];
+  let distance = Math.abs(closest.percent - value);
+  for (const entry of AVAILABILITY_LEVELS.slice(1)) {
+    const next = Math.abs(entry.percent - value);
+    if (next < distance) {
+      closest = entry;
+      distance = next;
+    }
+  }
+  return closest.level;
+}
+
+export function availabilityPercentForModel(model) {
+  const configured = Number(model?.availability_percent);
+  if (Number.isFinite(configured) && configured >= 0 && configured <= 100) return configured;
+  return availabilityPercent(model?.availability_level);
 }
 
 export const SCOPES = Object.freeze(["admin", "inference"]);
@@ -29,9 +51,11 @@ export const MODEL_DEFAULTS = Object.freeze({
   ttft_ms_min: 200,
   ttft_ms_max: 600,
   availability_level: 1,
+  availability_percent: 100,
   cache_hit_rate_min: 0,
   cache_hit_rate_max: 0,
   failure_delay_ms: 0,
+  thinking_consistency: true,
   context_window: 128000,
   enabled: true,
 });

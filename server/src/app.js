@@ -5,9 +5,13 @@ import express from "express";
 import { config } from "./config.js";
 import { logger } from "./logger.js";
 import { newRequestId } from "./lib/ids.js";
-import { appErrorBody, openAiErrorBody, zodDetails } from "./lib/errors.js";
+import { appErrorBody, anthropicErrorBody, anthropicErrorType, openAiErrorBody, zodDetails } from "./lib/errors.js";
+import { anthropicRouter } from "./routes/anthropic.js";
 import { openaiRouter } from "./routes/openai.js";
 import { adminRouter } from "./routes/admin.js";
+import { arkAdminRouter } from "./routes/ark-admin.js";
+import { arkBusinessRouter } from "./routes/ark.js";
+import { arkMediaRouter } from "./ark/media.js";
 import { mcpRouter } from "./routes/mcp.js";
 import { listSkills, readSkill, skillArchive, SKILL_NAME } from "./mcp/skill.js";
 
@@ -15,6 +19,7 @@ function requestContext(req, res, next) {
   const incoming = req.get("x-request-id");
   req.requestId = incoming && incoming.length <= 100 ? incoming : newRequestId();
   res.setHeader("x-request-id", req.requestId);
+  res.setHeader("x-mock-worker", process.env.MOCK_LLM_WORKER_INDEX || "1");
   next();
 }
 
@@ -29,12 +34,12 @@ function cors(req, res, next) {
   }
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "authorization, content-type, x-api-key, x-request-id, mcp-session-id, mcp-protocol-version, last-event-id",
+    "authorization, content-type, x-api-key, x-request-id, x-date, x-content-sha256, range, mcp-session-id, mcp-protocol-version, last-event-id",
   );
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
   res.setHeader(
     "Access-Control-Expose-Headers",
-    "x-request-id, x-mock-model, x-mock-cache, x-mock-plan-ttft-ms, x-mock-plan-tps, x-mock-output-tokens, x-mock-availability-level, x-mock-availability-percent, x-mock-failure-delay-ms, x-mock-ratelimit, x-ratelimit-limit-requests, x-ratelimit-remaining-requests, x-ratelimit-limit-tokens, x-ratelimit-remaining-tokens, x-ratelimit-reset, retry-after",
+    "x-request-id, x-mock-worker, x-mock-model, x-mock-protocol, x-mock-thinking, x-mock-cache, x-mock-plan-ttft-ms, x-mock-plan-tps, x-mock-output-tokens, x-mock-availability-level, x-mock-availability-percent, x-mock-failure-delay-ms, x-mock-ratelimit, x-ratelimit-limit-requests, x-ratelimit-remaining-requests, x-ratelimit-limit-tokens, x-ratelimit-remaining-tokens, x-ratelimit-reset, retry-after, accept-ranges, content-range",
   );
   if (req.method === "OPTIONS") {
     res.status(204).end();
@@ -50,9 +55,13 @@ function accessLog(req, res, next) {
   }
   const startedAt = performance.now();
   res.on("finish", () => {
-    logger.info(`${req.method} ${req.originalUrl} ${res.statusCode} ${Math.round(performance.now() - startedAt)}ms`);
+    logger.info(`${req.method} ${logUrl(req)} ${res.statusCode} ${Math.round(performance.now() - startedAt)}ms`);
   });
   next();
+}
+
+function logUrl(req) {
+  return req.originalUrl.toLowerCase().startsWith("/api/v1/ark/media/") ? req.originalUrl.split("?", 1)[0] : req.originalUrl;
 }
 
 export function createApp() {
@@ -67,10 +76,20 @@ export function createApp() {
   // MCP 必须在全局 JSON 解析之前挂载：Streamable HTTP 传输层需要自己读取请求体。
   app.use("/mcp", mcpRouter);
 
+  // 方舟业务路由需要在全局 JSON 解析前读取验签使用的原始请求体。
+  app.use(arkBusinessRouter);
+  app.use("/api/v1/ark/media", arkMediaRouter);
+
   app.use(express.json({ limit: "16mb" }));
 
   app.get("/api/v1/health", (req, res) => {
-    res.json({ ok: true, service: "mock-llm-server", version: config.version, uptime_s: Math.round(process.uptime()) });
+    res.json({
+      ok: true,
+      service: "mock-llm-server",
+      version: config.version,
+      worker: process.env.MOCK_LLM_WORKER_INDEX || "1",
+      uptime_s: Math.round(process.uptime()),
+    });
   });
 
   // Skill 文档公开，方便 Agent 在拿到 Key 之前先读取接入说明。
@@ -88,7 +107,9 @@ export function createApp() {
     res.send(archive);
   });
 
+  app.use("/v1", anthropicRouter);
   app.use("/v1", openaiRouter);
+  app.use("/api/v1/ark", arkAdminRouter);
   app.use("/api/v1", adminRouter);
 
   const distDir = config.webDist;
@@ -109,7 +130,7 @@ export function createApp() {
         service: "mock-llm-server",
         version: config.version,
         message: "前端尚未构建。开发模式请访问 Vite（默认 http://127.0.0.1:5173），或先运行 npm run build。",
-        endpoints: { openai: "/v1", admin: "/api/v1", mcp: "/mcp", skill: "/api/v1/skill" },
+        endpoints: { openai: "/v1", anthropic: "/v1/messages", admin: "/api/v1", mcp: "/mcp", skill: "/api/v1/skill" },
       });
     });
   }
@@ -155,7 +176,17 @@ export function createApp() {
       message = "请求体过大";
     }
 
-    if (status >= 500) logger.error(`${req.method} ${req.originalUrl} 失败`, error);
+    if (status >= 500) logger.error(`${req.method} ${logUrl(req)} 失败`, error);
+
+    if (req.originalUrl.startsWith("/v1/messages")) {
+      res.status(status).json(
+        anthropicErrorBody({
+          message,
+          type: anthropicErrorType(status),
+        }),
+      );
+      return;
+    }
 
     if (req.originalUrl.startsWith("/v1/")) {
       res.status(status).json(

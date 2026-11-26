@@ -67,8 +67,8 @@ export function prepare(sql) {
  */
 export function transaction(fn) {
   if (transactionDepth > 0) return fn();
-  transactionDepth += 1;
   db.exec("BEGIN IMMEDIATE");
+  transactionDepth += 1;
   try {
     const result = fn();
     db.exec("COMMIT");

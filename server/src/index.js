@@ -8,8 +8,21 @@ import { flushRequests, pruneRequests } from "./domain/usage.js";
 import { streamScheduler } from "./simulation/scheduler.js";
 import { closeDatabase } from "./db/index.js";
 import { getVocabStats } from "./simulation/vocab.js";
+import { clearAllCaches, clearModelCache } from "./simulation/cache.js";
+import { onClusterMessage } from "./cluster-bus.js";
+import { startArkIngest, stopArkIngest } from "./ark/media.js";
 
 async function main() {
+  onClusterMessage((message) => {
+    if (message.type === "cache:clear") {
+      clearAllCaches();
+      return;
+    }
+    if (message.type === "cache:model" && typeof message.modelId === "string") {
+      clearModelCache(message.modelId);
+    }
+  });
+
   seedDemoModels();
   const bootstrap = ensureBootstrapKey();
 
@@ -25,6 +38,7 @@ async function main() {
     server.once("error", reject);
     server.listen(config.port, config.host, resolve);
   });
+  startArkIngest();
 
   const address = server.address();
   const port = typeof address === "object" && address ? address.port : config.port;
@@ -67,6 +81,7 @@ async function main() {
     streamScheduler.stop();
     server.close();
     flushRequests();
+    await stopArkIngest();
     await rateLimiter.close();
     closeDatabase();
     setTimeout(() => process.exit(0), 100).unref?.();

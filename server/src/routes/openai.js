@@ -9,7 +9,7 @@ import { AppError, openAiErrorBody } from "../lib/errors.js";
 import { mulberry32, uniform, uniformInt } from "../lib/random.js";
 import { getModel, listModels } from "../domain/models.js";
 import { recordRequest } from "../domain/usage.js";
-import { availabilityPercent } from "../domain/constants.js";
+import { availabilityPercentForModel } from "../domain/constants.js";
 import { rateLimiter, rateLimitHeaders } from "../ratelimit/index.js";
 import { getCached, putCached } from "../simulation/cache.js";
 import { buildText, countMessageTokens, extractMessageText, WordStream } from "../simulation/generator.js";
@@ -68,7 +68,7 @@ function parseChatRequest(body) {
 }
 
 function samplePlan(model, rng) {
-  const capacityPercent = availabilityPercent(model.availability_level);
+  const capacityPercent = availabilityPercentForModel(model);
   const availabilityRoll = rng() * 100;
   const available = availabilityRoll < capacityPercent;
 
@@ -471,6 +471,7 @@ function respondJson(req, res, { model, requestId, promptTokens, targetTokens, p
           ttft_ms: plan.ttftMs,
           tps: Math.round(plan.tps * 10) / 10,
           availability_level: model.availability_level,
+          availability_percent: plan.capacityPercent,
           failure_delay_ms: model.failure_delay_ms,
           output_tokens_planned: plannedTokens,
           output_tokens_actual: completionTokens,
@@ -539,6 +540,7 @@ function respondCachedJson(req, res, { model, requestId, promptTokens, entry, pl
           ttft_ms: ttftMs,
           tps: Math.round(plan.tps * 10) / 10,
           availability_level: model.availability_level,
+          availability_percent: plan.capacityPercent,
           failure_delay_ms: model.failure_delay_ms,
           output_tokens_actual: completionTokens,
         },
@@ -649,7 +651,7 @@ async function handleChat(req, res) {
     });
     res.status(503).json(
       openAiErrorBody({
-        message: `模拟故障：模型 ${model.id} 当前不可用（可用性等级 L${model.availability_level}，本次抽样 ${plan.availabilityRoll.toFixed(2)}），请稍后重试`,
+        message: `模拟故障：模型 ${model.id} 当前不可用（配置可用性 ${plan.capacityPercent}%，本次抽样 ${plan.availabilityRoll.toFixed(2)}），请稍后重试`,
         type: "server_error",
         code: "model_unavailable",
       }),
@@ -705,6 +707,7 @@ openaiRouter.get("/models", (req, res) => {
       ttft_ms_min: model.ttft_ms_min,
       ttft_ms_max: model.ttft_ms_max,
       availability_level: model.availability_level,
+      availability_percent: model.availability_percent,
       cache_hit_rate_min: model.cache_hit_rate_min,
       cache_hit_rate_max: model.cache_hit_rate_max,
       failure_delay_ms: model.failure_delay_ms,

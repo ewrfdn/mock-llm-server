@@ -291,7 +291,7 @@ export default function Playground({ session }) {
                 <span>TPS {availability.tps_min}–{availability.tps_max}</span>
                 <span>TTFT {availability.ttft_ms_min}–{availability.ttft_ms_max}ms</span>
                 <span>缓存 {availability.cache_hit_rate_min}–{availability.cache_hit_rate_max}%</span>
-                <span>L{availability.availability_level}</span>
+                <span>可用性 {availability.availability_percent ?? 100}%</span>
               </div>
             ) : null}
 

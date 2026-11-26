@@ -16,7 +16,7 @@ Authorization: Bearer mllm_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 | --- | --- | --- |
 | GET | `/health` | 公开健康检查 |
 | GET | `/auth/whoami` | 任意有效 Key，返回当前 Key 与 scope |
-| GET | `/meta` | 可用性等级、默认值、限制、接口地址 |
+| GET | `/meta` | 可用性百分比/兼容等级、默认值、限制、接口地址 |
 | GET | `/system` | 版本、Redis、词表、缓存、数据库、活跃流 |
 | GET | `/models` | 模型列表 |
 | POST | `/models` | 创建模型 |
@@ -28,7 +28,8 @@ Authorization: Bearer mllm_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 | PATCH | `/api-keys/:id` | 改名 / 启用停用 |
 | POST | `/api-keys/:id/rotate` | 轮换 Key |
 | DELETE | `/api-keys/:id` | 删除 Key |
-| GET | `/requests?limit=&model=&key=&status=` | 请求历史 |
+| GET | `/requests?limit=&page=&model=&key=&status=&from=&to=` | 分页请求历史；返回 `items`、`total`、`page`、`limit`、`total_pages`。`from`/`to` 为毫秒时间戳，`status` 支持 `success`、`error`、`2xx`、`4xx`、`5xx` 或具体状态码 |
+| DELETE | `/requests` | 清空全部调用记录（包括尚未落盘的缓冲），返回删除行数 |
 | GET | `/stats?window=24h&series=60` | 概览、分钟序列、按模型聚合、最近请求 |
 | POST | `/cache/clear` | 清空模拟缓存 |
 | GET | `/skill` | Skill 文本（公开） |
@@ -50,6 +51,7 @@ Authorization: Bearer mllm_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
   "ttft_ms_min": 120,
   "ttft_ms_max": 350,
   "availability_level": 1,
+  "availability_percent": 100,
   "failure_delay_ms": 0,
   "cache_hit_rate_min": 10,
   "cache_hit_rate_max": 35,
@@ -106,6 +108,7 @@ Authorization: Bearer mllm_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
     "ttft_ms": 241,
     "tps": 112.4,
     "availability_level": 1,
+    "availability_percent": 100,
     "failure_delay_ms": 0,
     "output_tokens_planned": 356,
     "output_tokens_actual": 357
@@ -125,16 +128,118 @@ data: {"choices":[{"delta":{},"finish_reason":"stop",...}]}
 data: [DONE]
 ```
 
+## Anthropic 兼容 API（`/v1/messages`，需要 inference）
+
+请求头可使用 `Authorization: Bearer <API_KEY>` 或 `x-api-key: <API_KEY>`；`anthropic-version` 会被忽略。
+
+请求字段：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `model` | string | 必填 |
+| `messages` | array | 必填，`role` 为 `user` / `assistant`；content 支持字符串或 text block 数组 |
+| `max_tokens` | number | 必填，裁剪本次输出 |
+| `stream` | boolean | 默认 false |
+| `system` | string / array | 可选，支持 text block 数组，计入输入 token |
+| `temperature` | number | 可选，进入缓存键 |
+| `thinking` | object / boolean | 可选；`{"type":"enabled","budget_tokens":1024}` 或 `{"type":"adaptive"}` 开启，`{"type":"disabled"}` 关闭 |
+
+非流式响应示例：
+
+```json
+{
+  "id": "msg_...",
+  "type": "message",
+  "role": "assistant",
+  "model": "mock-fast",
+  "content": [{"type": "text", "text": "..."}],
+  "stop_reason": "max_tokens",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 18,
+    "output_tokens": 256,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  },
+  "mock": {
+    "cache_hit": false,
+    "ttft_ms": 241,
+    "tps": 112.4,
+    "availability_level": 1,
+    "availability_percent": 100,
+    "failure_delay_ms": 0,
+    "output_tokens_planned": 356,
+    "output_tokens_actual": 256
+  }
+}
+```
+
+流式响应为 Anthropic SSE 事件：
+
+```
+event: message_start
+data: {"type":"message_start","message":{...}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"..."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":256}}
+
+event: message_stop
+data: {"type":"message_stop"}
+```
+
+错误响应为 Anthropic 格式：
+
+```json
+{"type": "error", "error": {"type": "rate_limit_error", "message": "..."}}
+```
+
+`stop_reason` 为 `end_turn` 或 `max_tokens`；`model` 不存在返回 `not_found_error`，可用性抽样失败返回 `overloaded_error`。A 接口与 O 接口共用 Redis QPM/TPM、缓存、可用性和失败等待。
+
+### 思维链（thinking）
+
+模型配置了 `thinking_key` 且请求 `thinking` 开启时，响应会在 text 前包含：
+
+```json
+{"type":"thinking","thinking":"分析请求 ...。先拆解约束，再组织最终回答。","signature":"..."}
+```
+
+签名使用模型密钥做确定性 HMAC，绑定 model、system、tools、该块之前的消息和 thinking 文本。`thinking_consistency` 开启（默认）时，回传的 thinking / redacted_thinking block 会校验签名和前缀；不通过返回 400：
+
+```text
+messages.1.content.0: Invalid `signature` in `thinking` block
+```
+
+前缀变化时追加：
+
+```text
+The block is bound to a different conversation. Remove the block, or set
+`thinking.block_binding.prefix_mismatch_behavior` to "drop_block".
+```
+
+不同模型密钥签发的 block 同样返回第一句错误。模型没有 `thinking_key` 时不生成思维链，`x-mock-thinking` 为 `disabled`；有密钥但请求关闭时为 `off`。
+
 ## 响应头
 
 | Header | 说明 |
 | --- | --- |
 | `x-request-id` | 请求 ID |
+| `x-mock-protocol` | `anthropic`（A 接口）；O 接口不带此头 |
+| `x-mock-thinking` | A 接口：`signed` / `off` / `disabled` |
 | `x-mock-cache` | `hit` / `miss` / `off` |
 | `x-mock-plan-ttft-ms` | 本次抽样的 TTFT |
 | `x-mock-plan-tps` | 本次抽样的 TPS |
 | `x-mock-output-tokens` | 本次计划输出 token |
-| `x-mock-availability-level` | 可用性等级 |
+| `x-mock-availability-level` | 兼容旧版的可用性等级 |
+| `x-mock-availability-percent` | 当前配置的可用性百分比 |
 | `x-mock-failure-delay-ms` | 可用性失败时的等待毫秒数（仅 503 模拟失败响应携带） |
 | `x-ratelimit-limit-requests` / `remaining` | QPM 限流（Redis 已连接时） |
 | `x-ratelimit-limit-tokens` / `remaining` | TPM 限流 |

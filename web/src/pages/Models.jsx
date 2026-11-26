@@ -31,10 +31,14 @@ function emptyForm() {
     tps_max: "60",
     ttft_min: "200",
     ttft_max: "600",
-    availability_level: "1",
+    availability_percent: "100",
     cache_min: "0",
     cache_max: "0",
     failure_delay: "",
+    thinking_key: "",
+    thinking_key_set: false,
+    thinking_key_clear: false,
+    thinking_consistency: true,
     enabled: true,
   };
 }
@@ -53,10 +57,14 @@ function toForm(model) {
     tps_max: String(model.tps_max),
     ttft_min: String(model.ttft_ms_min),
     ttft_max: String(model.ttft_ms_max),
-    availability_level: String(model.availability_level),
+    availability_percent: String(model.availability_percent ?? 100),
     cache_min: String(model.cache_hit_rate_min),
     cache_max: String(model.cache_hit_rate_max),
     failure_delay: model.failure_delay_ms ? String(model.failure_delay_ms) : "",
+    thinking_key: "",
+    thinking_key_set: Boolean(model.thinking_key_set),
+    thinking_key_clear: false,
+    thinking_consistency: model.thinking_consistency !== false,
     enabled: model.enabled,
   };
 }
@@ -73,9 +81,9 @@ function buildCurl(modelId) {
   }'`;
 }
 
-function availabilityOf(meta, level) {
-  const found = meta?.availability_levels?.find((item) => item.level === Number(level));
-  return found || { level, percent: 100, label: `L${level}` };
+function availabilityOf(model) {
+  const percent = Number(model.availability_percent ?? 100);
+  return Number.isFinite(percent) ? percent : 100;
 }
 
 function rangeText(min, max, suffix = "") {
@@ -96,7 +104,6 @@ function Metric({ label, value, tone }) {
 export default function Models() {
   const { push } = useToast();
   const [models, setModels] = useState([]);
-  const [meta, setMeta] = useState(null);
   const [loading, setLoading] = useState(true);
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState(null);
@@ -108,9 +115,8 @@ export default function Models() {
 
   const load = useCallback(async () => {
     try {
-      const [modelData, metaData] = await Promise.all([api("/models"), api("/meta")]);
+      const modelData = await api("/models");
       setModels(modelData.items);
-      setMeta(metaData);
     } catch (error) {
       push(error.message, "error");
     } finally {
@@ -177,9 +183,10 @@ export default function Models() {
     if (Number(form.ttft_min) > Number(form.ttft_max)) return "TTFT 下限不能大于上限";
     if (Number(form.cache_min) > Number(form.cache_max)) return "缓存命中率下限不能大于上限";
     if (Number(form.cache_min) < 0 || Number(form.cache_max) > 100) return "缓存命中率必须在 0-100 之间";
-    const availabilityLevel = Number(form.availability_level);
-    if (!Number.isInteger(availabilityLevel) || availabilityLevel < 1 || availabilityLevel > 5) {
-      return "可用性等级必须是 1-5 的整数";
+    if (form.availability_percent.trim() === "") return "可用性不能为空";
+    const availability = Number(form.availability_percent);
+    if (!Number.isFinite(availability) || availability < 0 || availability > 100) {
+      return "可用性必须是 0-100 之间的数值";
     }
     if (form.failure_delay !== "") {
       const delay = Number(form.failure_delay);
@@ -188,6 +195,7 @@ export default function Models() {
     }
     if (Number(form.context_window) < Number(form.output_max)) return "上下文窗口不能小于输出上限";
     if (Number(form.context_window) < 1024) return "上下文窗口至少为 1024";
+    if (form.thinking_key.trim().length > 256) return "思维链签名密钥不能超过 256 个字符";
     return "";
   };
 
@@ -210,12 +218,18 @@ export default function Models() {
       tps_max: Number(form.tps_max),
       ttft_ms_min: Number(form.ttft_min),
       ttft_ms_max: Number(form.ttft_max),
-      availability_level: Number(form.availability_level),
+      availability_percent: Number(form.availability_percent),
       cache_hit_rate_min: Number(form.cache_min),
       cache_hit_rate_max: Number(form.cache_max),
       failure_delay_ms: form.failure_delay === "" ? 0 : Number(form.failure_delay),
+      thinking_consistency: form.thinking_consistency,
       enabled: form.enabled,
     };
+    if (form.thinking_key.trim()) {
+      payload.thinking_key = form.thinking_key.trim();
+    } else if (editing && form.thinking_key_clear) {
+      payload.thinking_key = "";
+    }
 
     setSaving(true);
     setFormError("");
@@ -311,7 +325,7 @@ export default function Models() {
       ) : (
         <div className="model-grid">
           {models.map((model) => {
-            const availability = availabilityOf(meta, model.availability_level);
+            const availability = availabilityOf(model);
             return (
               <article key={model.id} className={`model-card ${model.enabled ? "" : "disabled"}`}>
                 <div className="model-card-head">
@@ -361,11 +375,16 @@ export default function Models() {
                   <Metric label="TTFT" value={rangeText(model.ttft_ms_min, model.ttft_ms_max, " ms")} />
                   <Metric label="缓存命中率" value={rangeText(model.cache_hit_rate_min, model.cache_hit_rate_max, "%")} />
                   <Metric label="失败等待" value={model.failure_delay_ms ? `${formatNumber(model.failure_delay_ms)} ms` : "立即"} />
+                  <Metric
+                    label="思维链"
+                    value={model.thinking_key_set ? (model.thinking_consistency ? "签名 + 一致性" : "仅签名") : "关闭"}
+                    tone={model.thinking_key_set ? undefined : "muted"}
+                  />
                 </div>
 
                 <div className="model-foot">
-                  <Badge tone={availability.percent >= 99 ? "ok" : availability.percent >= 95 ? "warn" : "danger"}>
-                    {availability.label}
+                  <Badge tone={availability >= 99 ? "ok" : availability >= 95 ? "warn" : "danger"}>
+                    {availability}% 可用
                   </Badge>
                   <span className="muted">上下文 {compactNumber(model.context_window)} tokens</span>
                   <CopyButton text={buildCurl(model.id)} label="cURL" />
@@ -502,17 +521,17 @@ export default function Models() {
           <div className="form-section">
             <h3>可用性与缓存</h3>
             <div className="form-grid">
-              <Field label="可用性等级" hint="输入 1-5：1=100%，2=99.9%，3=99%，4=95%，5=90%；每次请求按概率模拟 503。">
+              <Field label="可用性（%）" hint="输入 0-100 的百分比，例如 99.9；每次请求按该概率成功，低于 100 会模拟 503。0 = 始终不可用。">
                 <input
                   className="input"
                   type="number"
-                  inputMode="numeric"
-                  min="1"
-                  max="5"
-                  step="1"
-                  value={form.availability_level}
-                  onChange={(event) => update("availability_level", event.target.value)}
-                  placeholder="1-5"
+                  inputMode="decimal"
+                  min="0"
+                  max="100"
+                  step="0.1"
+                  value={form.availability_percent}
+                  onChange={(event) => update("availability_percent", event.target.value)}
+                  placeholder="100"
                 />
               </Field>
               <Field label="失败等待时间（ms）" hint="可用性抽样失败时，先等待再返回 503；留空或 0 表示立即失败。">
@@ -534,6 +553,45 @@ export default function Models() {
                 onChange={(value) => setForm((current) => ({ ...current, cache_min: value.min, cache_max: value.max }))}
                 hint="命中时以 3-12ms 的 TTFT 返回同参数请求的缓存文本。"
               />
+            </div>
+          </div>
+
+          <div className="form-section">
+            <h3>思维链签名</h3>
+            <div className="form-grid">
+              <Field
+                label="签名密钥"
+                hint={editing ? "留空保持现有密钥；填写新值会替换。" : "留空表示不启用思维链签名。配置后 Anthropic thinking 会返回签名块。"}
+              >
+                <input
+                  className="input mono"
+                  type="password"
+                  value={form.thinking_key}
+                  onChange={(event) => update("thinking_key", event.target.value)}
+                  placeholder={editing && form.thinking_key_set ? "已配置，留空保持不变" : "留空不启用"}
+                  autoComplete="new-password"
+                />
+              </Field>
+              <Field label="一致性校验" hint="开启后校验 thinking 签名、system/tools 和历史前缀；不匹配返回 400。">
+                <Switch
+                  checked={form.thinking_consistency}
+                  onChange={(value) => update("thinking_consistency", value)}
+                  label={form.thinking_consistency ? "校验" : "不校验"}
+                />
+              </Field>
+              {editing && form.thinking_key_set ? (
+                <label className={`check-card ${form.thinking_key_clear ? "checked" : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={form.thinking_key_clear}
+                    onChange={(event) => update("thinking_key_clear", event.target.checked)}
+                  />
+                  <span>
+                    <strong>清除已配置密钥</strong>
+                    <small>保存后模型不再生成或校验思维链</small>
+                  </span>
+                </label>
+              ) : null}
             </div>
           </div>
         </form>

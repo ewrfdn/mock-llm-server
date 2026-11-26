@@ -33,6 +33,21 @@ export function openAiErrorBody({ message, type = "invalid_request_error", code 
   return { error: { message, type, param, code } };
 }
 
+/** Anthropic 风格的错误响应体。 */
+export function anthropicErrorBody({ message, type = "api_error" }) {
+  return { type: "error", error: { type, message } };
+}
+
+export function anthropicErrorType(status) {
+  if (status === 401) return "authentication_error";
+  if (status === 403) return "permission_error";
+  if (status === 404) return "not_found_error";
+  if (status === 429) return "rate_limit_error";
+  if (status === 503) return "overloaded_error";
+  if (status >= 500) return "api_error";
+  return "invalid_request_error";
+}
+
 /** 管理台 / 通用错误响应体 */
 export function appErrorBody({ message, code = "error", details }) {
   return { error: { code, message, ...(details ? { details } : {}) } };

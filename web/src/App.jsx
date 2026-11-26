@@ -3,15 +3,19 @@ import { api, clearToken, getToken, setToken, verifyKey } from "./api.js";
 import { Icon, ToastProvider, useToast } from "./components/ui.jsx";
 import Login from "./pages/Login.jsx";
 import Dashboard from "./pages/Dashboard.jsx";
+import Requests from "./pages/Requests.jsx";
 import Models from "./pages/Models.jsx";
 import ApiKeys from "./pages/ApiKeys.jsx";
 import Playground from "./pages/Playground.jsx";
 import McpSkills from "./pages/McpSkills.jsx";
+import Ark from "./pages/Ark.jsx";
 
 const NAV = [
   { id: "dashboard", label: "概览", icon: "dashboard", description: "请求、延迟与限流状态" },
+  { id: "requests", label: "调用记录", icon: "terminal", description: "按时间、状态和模型筛选调用记录" },
   { id: "models", label: "模型", icon: "models", description: "配置 mock 模型指标" },
   { id: "keys", label: "API Keys", icon: "key", description: "生成与管理访问 Key" },
+  { id: "ark", label: "方舟 Mock", icon: "layers", description: "管理审核样本、视频样片和 AK/SK" },
   { id: "playground", label: "调试台", icon: "play", description: "实时流式与并发测试" },
   { id: "mcp", label: "MCP & Skills", icon: "plug", description: "Agent 接入与文档下载" },
 ];
@@ -113,8 +117,10 @@ function Shell({ session, onLogout, route, navigate }) {
   const renderPage = () => {
     if (route === "playground") return <Playground session={session} />;
     if (!session.can_admin) return <NoPermission session={session} route={route} navigate={navigate} />;
+    if (route === "requests") return <Requests />;
     if (route === "models") return <Models />;
     if (route === "keys") return <ApiKeys session={session} />;
+    if (route === "ark") return <Ark />;
     if (route === "mcp") return <McpSkills />;
     return <Dashboard session={session} />;
   };

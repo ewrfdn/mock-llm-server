@@ -124,6 +124,62 @@ async function main() {
       Math.round(performance.now() - streamStartedAt)
     }ms`,
   );
+
+  const messageStartedAt = performance.now();
+  const message = await requestJson("/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({ ...body, max_tokens: 32 }),
+  });
+  const messageText = message.content?.find((part) => part.type === "text")?.text || "";
+  if (message.type !== "message" || !messageText) {
+    throw new Error("Anthropic 非流式响应格式不正确");
+  }
+  console.log(
+    `✓ messages: ${message.usage.output_tokens} tokens / ${Math.round(performance.now() - messageStartedAt)}ms / stop=${message.stop_reason}`,
+  );
+
+  const anthropicStreamResponse = await fetch(`${base}/v1/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ...body, stream: true, max_tokens: 32 }),
+  });
+  if (!anthropicStreamResponse.ok) {
+    const data = await anthropicStreamResponse.json().catch(() => null);
+    throw new Error(
+      `Anthropic 流式请求失败：HTTP ${anthropicStreamResponse.status} ${data?.error?.message || ""}`,
+    );
+  }
+
+  const anthropicReader = anthropicStreamResponse.body.getReader();
+  let anthropicBuffer = "";
+  let anthropicText = "";
+  let anthropicStop = false;
+  while (true) {
+    const { done, value } = await anthropicReader.read();
+    if (done) break;
+    anthropicBuffer += decoder.decode(value, { stream: true });
+    let index;
+    while ((index = anthropicBuffer.indexOf("\n\n")) >= 0) {
+      const block = anthropicBuffer.slice(0, index);
+      anthropicBuffer = anthropicBuffer.slice(index + 2);
+      for (const line of block.split("\n")) {
+        if (!line.startsWith("data:")) continue;
+        try {
+          const parsed = JSON.parse(line.slice(5).trim());
+          if (parsed.type === "content_block_delta" && parsed.delta?.text) {
+            anthropicText += parsed.delta.text;
+          }
+          if (parsed.type === "message_stop") anthropicStop = true;
+        } catch {
+          /* ignore malformed frame */
+        }
+      }
+    }
+  }
+  if (!anthropicStop) throw new Error("Anthropic 流式响应缺少 message_stop");
+  if (!anthropicText) throw new Error("Anthropic 流式响应没有内容");
+  console.log(`✓ anthropic stream: ${anthropicText.length} chars`);
+
   console.log("\n全部通过。");
 }
 

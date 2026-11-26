@@ -24,15 +24,11 @@
 - 非流式：包含在总耗时中，响应体 `mock.ttft_ms` 返回计划值。
 - 缓存命中：固定 3-12ms（模拟缓存读取），不受模型 TTFT 范围影响。
 
-## 可用性等级（availability_level）
+## 可用性（availability_percent）
 
-| 等级 | 成功率 |
-| --- | --- |
-| 1 | 100% |
-| 2 | 99.9% |
-| 3 | 99% |
-| 4 | 95% |
-| 5 | 90% |
+- 配置范围 `0` - `100`，支持小数，代表每次请求成功的概率。
+- `100` 表示始终可用，`0` 表示始终返回 503；例如 `99.9` 表示千分之一的请求失败。
+- 旧字段 `availability_level` 仍可用：1=100%，2=99.9%，3=99%，4=95%，5=90%；推荐直接用 `availability_percent`。
 
 失败请求返回 HTTP 503，code `model_unavailable`，`retry-after: 2`。QPM 预扣仍会消耗；这符合真实网关里“失败请求也计入请求数”的行为。
 
@@ -47,10 +43,17 @@
 ## 缓存命中率（cache_hit_rate_min / max）
 
 - 每次请求抽样一个命中概率；只有抽样命中且缓存存在时才会直接返回。
-- 缓存键：模型 ID + messages 文本 + max_tokens + temperature + seed。
+- 缓存键：协议（O/A）+ 模型 ID + messages 文本 + max_tokens + temperature；O 还包含 seed，A 包含 system 文本和 thinking 开关。
 - 缓存是进程内 LRU：默认 TTL 10 分钟、每模型 300 条、单条文本上限 200,000 字符；可通过 `CACHE_TTL_MS`、`CACHE_MAX_ENTRIES`、`CACHE_MAX_CHARS` 调整。
 - 流式与非流式共享同一份缓存；缓存响应仍会以 SSE 分 4 段快速输出。
-- `usage.prompt_tokens_details.cached_tokens` 在命中时等于 prompt tokens；响应头 `x-mock-cache: hit`。
+- O 的 `usage.prompt_tokens_details.cached_tokens` 在命中时等于 prompt tokens；A 的 `usage.cache_read_input_tokens` 在命中时等于 input tokens；响应头 `x-mock-cache: hit`。
+
+## 思维链签名（thinking_key / thinking_consistency）
+
+- 仅 Anthropic `/v1/messages`：模型配置 `thinking_key` 且请求带 `thinking`（enabled / adaptive）时，响应在 text 前返回 thinking block。
+- 签名是 HMAC，绑定模型、system、tools、thinking block 之前的消息和 thinking 文本；同一会话前缀重复请求会得到相同签名。
+- `thinking_consistency=true` 时，请求中已有的 thinking / redacted_thinking block 会逐个校验；签名错返回 400 `Invalid \`signature\` in \`thinking\` block`，前缀变化会在同一句后追加 `The block is bound to a different conversation...`。
+- 密钥为空：不生成 thinking；请求关闭：不生成 thinking，且不校验历史签名；不同模型密钥签发的 block 验签失败。
 
 ## QPM / TPM
 
@@ -65,8 +68,8 @@
 
 | 场景 | 建议 |
 | --- | --- |
-| 客户端超时 / 重试 | `ttft 3000-8000`，`availability_level 4`，`failure_delay_ms 5000` |
+| 客户端超时 / 重试 | `ttft 3000-8000`，`availability_percent 95`，`failure_delay_ms 5000` |
 | 超长输出 | `output_tokens 32768-200000`，`tps 200-800`，`max_tokens` 不设或设很大 |
 | 限流演练 | Redis + `qpm_limit 10`，`tpm_limit 2000`，并发 20 |
 | 缓存演练 | `cache_hit_rate 80-100`，相同 messages 连续请求 |
-| 高并发压测 | `ttft 10-50`，`tps 500-2000`，`availability_level 1`，输出 64-256 tokens |
+| 高并发压测 | `ttft 10-50`，`tps 500-2000`，`availability_percent 100`，输出 64-256 tokens |

@@ -4,6 +4,7 @@ import { config } from "../config.js";
 import { logger } from "../logger.js";
 import { newApiKey, newId } from "../lib/ids.js";
 import { sha256 } from "../lib/hash.js";
+import { availabilityPercent } from "../domain/constants.js";
 import { prepare } from "./index.js";
 
 const DEMO_MODELS = [
@@ -71,10 +72,10 @@ export function seedDemoModels() {
     INSERT INTO models (
       id, display_name, description, qpm_limit, tpm_limit,
       output_tokens_min, output_tokens_max, tps_min, tps_max,
-      ttft_ms_min, ttft_ms_max, availability_level,
+      ttft_ms_min, ttft_ms_max, availability_level, availability_percent,
       cache_hit_rate_min, cache_hit_rate_max, failure_delay_ms, context_window,
       enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
   `);
 
   for (const model of DEMO_MODELS) {
@@ -91,6 +92,7 @@ export function seedDemoModels() {
       model.ttft_ms_min,
       model.ttft_ms_max,
       model.availability_level,
+      model.availability_percent ?? availabilityPercent(model.availability_level),
       model.cache_hit_rate_min,
       model.cache_hit_rate_max,
       model.failure_delay_ms || 0,

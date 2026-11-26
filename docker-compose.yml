@@ -1,0 +1,57 @@
+name: mock-llm-server
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mock-llm-server:local
+    ports:
+      - "${APP_PORT:-8787}:8787"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      WORKERS: "${WORKERS:-1}"
+      DATA_DIR: "/app/data"
+      PUBLIC_BASE_URL: "http://localhost:${APP_PORT:-8787}"
+      REDIS_URL: "redis://redis:6379/0"
+      REDIS_PREFIX: "${REDIS_PREFIX:-mockllm}"
+      SEED_DEMO: "${SEED_DEMO:-true}"
+      LOG_REQUESTS: "${LOG_REQUESTS:-false}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+      CORS_ORIGIN: "${CORS_ORIGIN:-*}"
+      MAX_OUTPUT_TOKENS: "${MAX_OUTPUT_TOKENS:-1000000}"
+      CACHE_TTL_MS: "${CACHE_TTL_MS:-600000}"
+      CACHE_MAX_ENTRIES: "${CACHE_MAX_ENTRIES:-300}"
+      CACHE_MAX_CHARS: "${CACHE_MAX_CHARS:-200000}"
+      REQUESTS_RETENTION: "${REQUESTS_RETENTION:-20000}"
+      BOOTSTRAP_API_KEY: "${BOOTSTRAP_API_KEY:-}"
+    volumes:
+      - mock-data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  mock-data:
+  redis-data:

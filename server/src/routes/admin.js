@@ -9,9 +9,16 @@ import {
   deleteApiKey,
   countApiKeys,
 } from "../domain/api-keys.js";
-import { getStats, listRequests, countRequestsSince } from "../domain/usage.js";
+import {
+  getStats,
+  listRequests,
+  countRequests,
+  countRequestsSince,
+  clearRequests,
+} from "../domain/usage.js";
 import { getVocabStats } from "../simulation/vocab.js";
 import { clearAllCaches, cacheStats } from "../simulation/cache.js";
+import { broadcastToWorkers } from "../cluster-bus.js";
 import { streamScheduler } from "../simulation/scheduler.js";
 import { rateLimiter } from "../ratelimit/index.js";
 import { AVAILABILITY_LEVELS, MODEL_DEFAULTS, SCOPES, SCOPE_LABELS } from "../domain/constants.js";
@@ -68,6 +75,7 @@ adminRouter.get("/meta", (req, res) => {
   res.json({
     version: config.version,
     availability_levels: AVAILABILITY_LEVELS,
+    availability_percent: { min: 0, max: 100, default: 100 },
     scopes: SCOPES,
     scope_labels: SCOPE_LABELS,
     defaults: MODEL_DEFAULTS,
@@ -79,6 +87,9 @@ adminRouter.get("/meta", (req, res) => {
     },
     endpoints: {
       openai_base_url: "/v1",
+      chat_completions_url: "/v1/chat/completions",
+      anthropic_base_url: "/v1",
+      messages_url: "/v1/messages",
       mcp_url: "/mcp",
       skill_url: "/api/v1/skill",
       skill_download_url: "/api/v1/skill/download",
@@ -182,14 +193,29 @@ adminRouter.delete("/api-keys/:id", (req, res) => {
 });
 
 adminRouter.get("/requests", (req, res) => {
-  const items = listRequests({
-    limit: req.query.limit,
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 50));
+  const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+  const filters = {
     modelId: req.query.model,
     apiKeyId: req.query.key,
     status: req.query.status,
     since: req.query.since,
+    from: req.query.from,
+    to: req.query.to,
+  };
+  const items = listRequests({
+    ...filters,
+    limit,
+    offset: (page - 1) * limit,
   });
-  res.json({ items });
+  const total = countRequests(filters);
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  res.json({ items, total, page, limit, total_pages: totalPages });
+});
+
+adminRouter.delete("/requests", (req, res) => {
+  const removed = clearRequests();
+  res.json({ ok: true, removed });
 });
 
 adminRouter.get("/stats", (req, res) => {
@@ -201,6 +227,7 @@ adminRouter.get("/stats", (req, res) => {
 adminRouter.post("/cache/clear", (req, res) => {
   const before = cacheStats();
   clearAllCaches();
+  broadcastToWorkers({ type: "cache:clear" });
   res.json({ ok: true, cleared: before.entries });
 });
 

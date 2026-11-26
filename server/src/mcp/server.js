@@ -66,7 +66,8 @@ const modelFieldShape = {
   tps_max: z.number().min(0.1).max(100000).optional().describe("输出 tokens/秒范围上限。"),
   ttft_ms_min: z.number().int().min(0).max(600000).optional().describe("首 token 延迟 TTFT 范围下限（毫秒）。"),
   ttft_ms_max: z.number().int().min(0).max(600000).optional().describe("首 token 延迟 TTFT 范围上限（毫秒）。"),
-  availability_level: z.number().int().min(1).max(5).optional().describe("可用性等级：1=100%，2=99.9%，3=99%，4=95%，5=90%。每次请求按该概率抽样是否成功。"),
+  availability_level: z.number().int().min(1).max(5).optional().describe("兼容旧版的可用性等级：1=100%，2=99.9%，3=99%，4=95%，5=90%。推荐改用 availability_percent。"),
+  availability_percent: z.number().min(0).max(100).optional().describe("可用性百分比 0-100，每次请求按该概率决定是否成功；0 表示始终 503，100 表示始终可用。优先于 availability_level。"),
   cache_hit_rate_min: z.number().min(0).max(100).optional().describe(`缓存命中率范围下限。${percentDescription}`),
   cache_hit_rate_max: z.number().min(0).max(100).optional().describe("缓存命中率范围上限。"),
   failure_delay_ms: z
@@ -76,6 +77,15 @@ const modelFieldShape = {
     .max(600000)
     .optional()
     .describe("可用性抽样失败时，等待多少毫秒再返回 503；0 或省略表示立即失败。"),
+  thinking_key: z
+    .string()
+    .max(256)
+    .optional()
+    .describe("思维链签名密钥；留空或省略表示不启用思维链。密钥不会出现在模型列表响应中。"),
+  thinking_consistency: z
+    .boolean()
+    .optional()
+    .describe("是否校验回传 thinking block 的签名和 system/tools/历史前缀；默认 true。"),
   context_window: z.number().int().min(1024).max(10000000).optional().describe("上下文窗口 token 数，必须 >= output_tokens_max。"),
   enabled: z.boolean().optional().describe("是否启用该模型。"),
 };
@@ -101,7 +111,7 @@ export function createMcpServer() {
     {
       instructions:
         "Mock LLM Server 的管理 MCP。用 list_models 查看 mock 模型，用 create_model / update_model / delete_model 配置模型指标。" +
-        "模型本身对外提供 OpenAI 兼容的 /v1/chat/completions 接口。此 MCP 端点当前不鉴权。",
+        "模型本身对外提供 OpenAI 兼容的 /v1/chat/completions 和 Anthropic 兼容的 /v1/messages 接口。此 MCP 端点当前不鉴权。",
     },
   );
 
@@ -110,7 +120,7 @@ export function createMcpServer() {
     "get_server_info",
     {
       title: "Get server info",
-      description: "返回服务地址、鉴权方式、Redis 限流状态、词表信息、可用性等级以及各接口说明。",
+      description: "返回服务地址、鉴权方式、Redis 限流状态、词表信息、可用性配置以及各接口说明。",
       inputSchema: {},
     },
     tool(async () => ({
@@ -121,6 +131,7 @@ export function createMcpServer() {
         openai_base: `${config.publicBaseUrl}/v1`,
         models: `${config.publicBaseUrl}/v1/models`,
         chat_completions: `${config.publicBaseUrl}/v1/chat/completions`,
+        anthropic_messages: `${config.publicBaseUrl}/v1/messages`,
         admin_api: `${config.publicBaseUrl}/api/v1`,
         mcp: `${config.publicBaseUrl}/mcp`,
         skill: `${config.publicBaseUrl}/api/v1/skill`,
@@ -144,9 +155,12 @@ export function createMcpServer() {
         output_tokens_min_max: "每次请求在范围内均匀抽样目标输出长度。",
         tps_min_max: "每次请求在范围内均匀抽样输出速度，流式响应按该速度产生 token。",
         ttft_ms_min_max: "每次请求在范围内均匀抽样首 token 延迟。",
-        availability_level: "1=100%，2=99.9%，3=99%，4=95%，5=90%；按概率返回 503 model_unavailable。",
+        availability_percent: "可用性百分比 0-100；每次请求按该概率返回成功，否则返回 503 model_unavailable。",
+        availability_level: "兼容旧版的 1-5 等级；映射 100%、99.9%、99%、95%、90%，新配置建议直接使用 availability_percent。",
         cache_hit_rate_min_max: "每次请求抽样命中概率；命中时以 3-12ms 的 TTFT 返回同参数请求的缓存文本。",
         failure_delay_ms: "可用性抽样判定失败时，先等待该毫秒数再返回 503；0 表示立即失败。",
+        thinking_key: "配置后 Anthropic /v1/messages 在 thinking 开启时返回签名 thinking block；留空不启用。",
+        thinking_consistency: "开启时校验回传 thinking block 的 HMAC 签名和 system/tools/历史前缀；不匹配返回 400。",
       },
     })),
   );
@@ -183,8 +197,8 @@ export function createMcpServer() {
     {
       title: "Create mock model",
       description:
-        "创建一个 mock 模型。未提供的指标使用默认值：输出 128-1024 tokens、TPS 20-60、TTFT 200-600ms、可用性 L1、缓存 0-0、失败等待 0ms、QPM/TPM 不限。" +
-        "可用性等级 1 表示 100% 可用。",
+        "创建一个 mock 模型。未提供的指标使用默认值：输出 128-1024 tokens、TPS 20-60、TTFT 200-600ms、可用性 100%、缓存 0-0、失败等待 0ms、QPM/TPM 不限。" +
+        "推荐用 availability_percent 指定 0-100 的可用性百分比。",
       inputSchema: createModelShape,
     },
     tool(async (args) => {

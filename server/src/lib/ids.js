@@ -21,6 +21,10 @@ export function newCompletionId() {
   return `chatcmpl-${randomUUID().replaceAll("-", "").slice(0, 26)}`;
 }
 
+export function newMessageId() {
+  return `msg_${randomUUID().replaceAll("-", "").slice(0, 26)}`;
+}
+
 export function newApiKey() {
   return `mllm_${randomString(40)}`;
 }

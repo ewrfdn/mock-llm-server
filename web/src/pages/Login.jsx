@@ -102,6 +102,7 @@ export default function Login({ onLogin, initialError = "" }) {
 
         <div className="login-endpoints">
           <span><i>API</i> /v1</span>
+          <span><i>A</i> /v1/messages</span>
           <span><i>MCP</i> /mcp</span>
           <span><i>Skill</i> /api/v1/skill</span>
         </div>

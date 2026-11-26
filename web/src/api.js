@@ -53,7 +53,8 @@ async function parseResponse(response) {
 async function request(path, { method = "GET", body, token, headers = {}, signal } = {}) {
   const authToken = token === undefined ? getToken() : token;
   const finalHeaders = { ...headers };
-  if (body !== undefined && !finalHeaders["Content-Type"]) finalHeaders["Content-Type"] = "application/json";
+  const jsonBody = body !== undefined && !(body instanceof FormData);
+  if (jsonBody && !finalHeaders["Content-Type"]) finalHeaders["Content-Type"] = "application/json";
   if (authToken) finalHeaders.Authorization = `Bearer ${authToken}`;
 
   let response;
@@ -62,7 +63,7 @@ async function request(path, { method = "GET", body, token, headers = {}, signal
       method,
       signal,
       headers: finalHeaders,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: jsonBody ? JSON.stringify(body) : body,
     });
   } catch (error) {
     if (error?.name === "AbortError") throw error;
